@@ -11,6 +11,9 @@ from robot_drive import LIFT_DIRECTIONS, MAX_LIFT_MS, MAX_MOVE_MS
 PORT = 8080
 HANDSHAKE_TIMEOUT = 5.0
 HANDSHAKE_RETRY = 0.75
+LIFT_PROBE_WINDOW = 1.5
+LIFT_PROBE = b"? LIFT\n"
+STANDARD_PROBE = b"?\n"
 MOVE_GRACE_SECONDS = 0.4
 MOTOR_CODES = {"forward": "R", "backward": "L", "left": "F", "right": "B", "up": "U", "down": "D"}
 
@@ -73,13 +76,17 @@ class RobotLink(QObject):
             peer.readyRead.connect(self._read)
             peer.disconnected.connect(self._disconnected)
             self._input = b""
-            self._probe_command = b"? LIFT\n"
+            self._probe_command = LIFT_PROBE
             now = perf_counter()
+            self._lift_probe_deadline = now + LIFT_PROBE_WINDOW
             self._deadline = now + HANDSHAKE_TIMEOUT
             self._set_status("ESP32 linked over TCP. Waiting for the firmware reply…")
             self._probe(now)
 
     def _probe(self, now):
+        if self._probe_command == LIFT_PROBE and now >= self._lift_probe_deadline:
+            self._probe_command = STANDARD_PROBE
+            self._set_status("ESP32 linked over TCP. Trying the standard firmware handshake…")
         self._next_probe = now + HANDSHAKE_RETRY
         self._write(self._probe_command)
 
@@ -95,11 +102,12 @@ class RobotLink(QObject):
                     self.supports_lift = line == b"READY 1 LIFT"
                     self.ready = True
                     self._deadline = 0.0
-                    self._set_status("ESP32 connected · lift available" if self.supports_lift else "ESP32 connected")
+                    self._set_status("ESP32 connected · lift available" if self.supports_lift else "ESP32 connected · drive only")
             elif line == b"ERR" and not self.ready:
-                if self._probe_command == b"? LIFT\n":
-                    self._probe_command = b"?\n"
-                    self._probe(perf_counter())
+                if self._probe_command == LIFT_PROBE:
+                    now = perf_counter()
+                    self._lift_probe_deadline = now
+                    self._probe(now)
             elif line.startswith(b"DONE ") and self.ready:
                 if self.pending is not None and line == f"DONE {self.pending}".encode():
                     self._finish_move()
