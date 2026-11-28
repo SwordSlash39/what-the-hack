@@ -1,0 +1,254 @@
+#include <WiFi.h>
+
+#if !__has_include("control_wifi.h")
+#error "Copy control_wifi.example.h to control_wifi.h and set your hotspot credentials."
+#endif
+#include "control_wifi.h"
+const IPAddress serverIP(192, 168, 137, 1);
+const uint16_t serverPort = 8080;
+
+WiFiClient client;
+
+// Motor pins
+int m1r1 = 6;
+int m1r2 = 7;
+int m2r1 = 12;
+int m2r2 = 13;
+
+const uint32_t NUDGE_MS = 200;
+const uint32_t MAX_MOVE_MS = 500;
+const uint32_t BRAKE_MS = 30;
+const uint32_t WIFI_RETRY_MS = 15000;
+const uint32_t TCP_RETRY_MS = 1000;
+const uint32_t TCP_LOG_INTERVAL_MS = 5000;
+
+uint32_t startedAt = 0;
+uint32_t activeMs = 0;
+uint32_t lastStopAt = 0;
+uint32_t lastWifiAttempt = 0;
+uint32_t lastTcpAttempt = 0;
+uint32_t lastTcpReport = 0;
+bool hadWifiAddress = false;
+uint32_t moveId = 0;
+uint32_t pendingMs = 0;
+char pendingDirection = 0;
+char input[40];
+size_t inputLength = 0;
+bool inputOverflow = false;
+
+void mforward(int mno) {
+  if (mno == 1) {
+    digitalWrite(m1r1, LOW);
+    digitalWrite(m1r2, HIGH);
+  } else {
+    digitalWrite(m2r1, LOW);
+    digitalWrite(m2r2, HIGH);
+  }
+}
+
+void mrev(int mno) {
+  if (mno == 1) {
+    digitalWrite(m1r1, HIGH);
+    digitalWrite(m1r2, LOW);
+  } else {
+    digitalWrite(m2r1, HIGH);
+    digitalWrite(m2r2, LOW);
+  }
+}
+
+void mstop(int mno) {
+  if (mno == 1) {
+    digitalWrite(m1r1, HIGH);
+    digitalWrite(m1r2, HIGH);
+  } else {
+    digitalWrite(m2r1, HIGH);
+    digitalWrite(m2r2, HIGH);
+  }
+}
+
+void timeMovement(uint32_t durationMs) {
+  startedAt = millis();
+  activeMs = durationMs;
+}
+
+void front(uint32_t durationMs) {
+  mforward(1);
+  mforward(2);
+  timeMovement(durationMs);
+}
+
+void back(uint32_t durationMs) {
+  mrev(1);
+  mrev(2);
+  timeMovement(durationMs);
+}
+
+void left(uint32_t durationMs) {
+  mforward(1);
+  mrev(2);
+  timeMovement(durationMs);
+}
+
+void right(uint32_t durationMs) {
+  mforward(2);
+  mrev(1);
+  timeMovement(durationMs);
+}
+
+void stopp() {
+  mstop(1);
+  mstop(2);
+  if (activeMs) lastStopAt = millis();
+  activeMs = 0;
+  pendingDirection = 0;
+  moveId = 0;
+}
+
+void serviceMovement() {
+  uint32_t now = millis();
+  if (activeMs && now - startedAt >= activeMs) {
+    uint32_t finished = moveId;
+    stopp();
+    if (finished) client.printf("DONE %lu\n", (unsigned long)finished);
+  }
+  if (!pendingDirection || now - lastStopAt < BRAKE_MS) return;
+  char direction = pendingDirection;
+  pendingDirection = 0;
+  switch (direction) {
+    case 'F': front(pendingMs); break;
+    case 'B': back(pendingMs); break;
+    case 'L': left(pendingMs); break;
+    case 'R': right(pendingMs); break;
+  }
+}
+
+bool readNumber(const char *&p, uint32_t &value, uint32_t limit) {
+  if (*p < '0' || *p > '9') return false;
+  value = 0;
+  while (*p >= '0' && *p <= '9') {
+    uint32_t digit = *p++ - '0';
+    if (value > limit / 10 || (value == limit / 10 && digit > limit % 10)) return false;
+    value = value * 10 + digit;
+  }
+  return value > 0;
+}
+
+bool handleCommand(const char *line) {
+  char command = *line;
+  const char *p = line + 1;
+  if ((command == 'S' || command == '?') && !*p) {
+    stopp();
+    if (command == '?') {
+      client.print("READY 1\n");
+      Serial.println("[TCP] READY 1 sent");
+    }
+    return true;
+  }
+  if (command != 'F' && command != 'B' && command != 'L' && command != 'R') return false;
+
+  uint32_t durationMs = NUDGE_MS;
+  uint32_t id = 0;
+  if (*p && (*p++ != ' ' || !readNumber(p, durationMs, MAX_MOVE_MS))) return false;
+  if (*p && (*p++ != ' ' || !readNumber(p, id, UINT32_MAX))) return false;
+  if (*p) return false;
+
+  stopp();
+  pendingDirection = command;
+  pendingMs = durationMs;
+  moveId = id;
+  return true;
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(m1r1, OUTPUT);
+  pinMode(m1r2, OUTPUT);
+  pinMode(m2r1, OUTPUT);
+  pinMode(m2r2, OUTPUT);
+
+  stopp();
+
+  Serial.println("[Robot] Timed socket control");
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(ssid, password);
+  lastWifiAttempt = millis();
+  Serial.println("[Wi-Fi] Waiting for a hotspot address");
+}
+
+void reconnect(bool wifiReady) {
+  uint32_t now = millis();
+  if (!wifiReady) {
+    if (hadWifiAddress) {
+      hadWifiAddress = false;
+      client.stop();
+      lastWifiAttempt = now;
+      Serial.println("[Wi-Fi] Hotspot address lost");
+    }
+    // Give association and DHCP time to finish before forcing a reconnect.
+    if (now - lastWifiAttempt >= WIFI_RETRY_MS) {
+      lastWifiAttempt = now;
+      Serial.printf("[Wi-Fi] Still waiting for an address (status %u)\n", (unsigned)WiFi.status());
+      WiFi.reconnect();
+    }
+    return;
+  }
+
+  if (!hadWifiAddress) {
+    hadWifiAddress = true;
+    lastTcpAttempt = now - TCP_RETRY_MS;
+    lastTcpReport = now - TCP_LOG_INTERVAL_MS;
+    Serial.print("[Wi-Fi] Joined with address ");
+    Serial.println(WiFi.localIP());
+  }
+  if (now - lastTcpAttempt < TCP_RETRY_MS) return;
+  lastTcpAttempt = now;
+  client.stop();
+  if (client.connect(serverIP, serverPort, 1000)) {
+    client.setNoDelay(true);
+    Serial.println("[TCP] Connected to Socket Robot");
+  } else if (now - lastTcpReport >= TCP_LOG_INTERVAL_MS) {
+    lastTcpReport = now;
+    Serial.print("[TCP] Couldn't reach ");
+    Serial.print(serverIP);
+    Serial.printf(":%u\n", (unsigned)serverPort);
+  }
+}
+
+void loop() {
+  bool wifiReady = WiFi.status() == WL_CONNECTED;
+  // Reconnect calls can block, so take this path only with the motors stopped.
+  if (!wifiReady || !client.connected()) {
+    if (activeMs || pendingDirection) stopp();
+    inputLength = 0;
+    inputOverflow = false;
+    reconnect(wifiReady);
+    delay(2);
+    return;
+  }
+
+  for (int i = 0; i < 96 && client.available(); ++i) {
+    int next = client.read();
+    if (next < 0) break;
+    if (next == '\r') continue;
+    if (next == '\n') {
+      input[inputLength] = '\0';
+      if (inputOverflow || (inputLength && !handleCommand(input))) {
+        stopp();
+        client.print("ERR\n");
+      }
+      inputLength = 0;
+      inputOverflow = false;
+    } else if (!inputOverflow) {
+      if (next < ' ' || next > '~' || inputLength == sizeof(input) - 1) {
+        inputOverflow = true;
+        stopp();
+      } else {
+        input[inputLength++] = (char)next;
+      }
+    }
+  }
+  serviceMovement();
+  delay(2);
+}

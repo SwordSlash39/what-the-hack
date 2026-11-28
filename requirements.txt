@@ -1,0 +1,6 @@
+torch==2.11.0
+torchvision==0.26.0
+ultralytics==8.4.220
+opencv-python==4.13.0.92
+cv2-enumerate-cameras==1.4.0
+PySide6-Essentials==6.10.2

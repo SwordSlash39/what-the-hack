@@ -1,0 +1,6 @@
+.models/
+.calibration/
+.setup/
+.venv/
+__pycache__/
+/control_wifi.h
