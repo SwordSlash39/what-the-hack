@@ -26,10 +26,10 @@ ESC    Quit
 """)
 
 keymap = {
-    "up": "R",
-    "down": "L",
-    "left":  "F",
-    "right": "B",
+    "up": "L",
+    "down": "R",
+    "left": "B",
+    "right": "F",
     "space": "S",
 }
 

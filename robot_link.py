@@ -15,7 +15,7 @@ LIFT_PROBE_WINDOW = 1.5
 LIFT_PROBE = b"? LIFT\n"
 STANDARD_PROBE = b"?\n"
 MOVE_GRACE_SECONDS = 0.4
-MOTOR_CODES = {"forward": "R", "backward": "L", "left": "F", "right": "B", "up": "U", "down": "D"}
+MOTOR_CODES = {"forward": "L", "backward": "R", "left": "B", "right": "F", "up": "U", "down": "D"}
 
 
 class RobotLink(QObject):
