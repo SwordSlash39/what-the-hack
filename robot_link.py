@@ -5,11 +5,14 @@ from time import perf_counter
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QTcpServer
 
-from robot_drive import MAX_MOVE_MS
+from robot_drive import LIFT_DIRECTIONS, MAX_LIFT_MS, MAX_MOVE_MS
 
 
 PORT = 8080
-MOTOR_CODES = {"forward": "R", "backward": "L", "left": "F", "right": "B"}
+HANDSHAKE_TIMEOUT = 5.0
+HANDSHAKE_RETRY = 0.75
+MOVE_GRACE_SECONDS = 0.4
+MOTOR_CODES = {"forward": "R", "backward": "L", "left": "F", "right": "B", "up": "U", "down": "D"}
 
 
 class RobotLink(QObject):
@@ -26,10 +29,12 @@ class RobotLink(QObject):
         self.port = port
         self.peer = None
         self.ready = False
+        self.supports_lift = False
         self.status = ""
         self.pending = None
         self._deadline = 0.0
         self._next_listen = 0.0
+        self._next_probe = 0.0
         self._next_id = 1
         self._input = b""
         self.poll(perf_counter())
@@ -46,10 +51,14 @@ class RobotLink(QObject):
             else:
                 self._set_status(f"TCP {self.port} unavailable. Close control.py or the other robot app.")
         if self._deadline and now >= self._deadline:
-            if self.ready:
-                self._fail("The ESP32 did not confirm that the movement ended.")
+            if self.pending is None:
+                self._fail("Timed out waiting for the ESP32 firmware reply.")
+            elif self.peer.state() == QAbstractSocket.SocketState.ConnectedState:
+                self._finish_move()
             else:
-                self._fail("The ESP32 needs the timed control.ino firmware.")
+                self._fail("ESP32 disconnected. Approach stopped.")
+        elif self.peer is not None and not self.ready and now >= self._next_probe:
+            self._probe(now)
 
     def _accept(self):
         while self.server.hasPendingConnections():
@@ -64,9 +73,15 @@ class RobotLink(QObject):
             peer.readyRead.connect(self._read)
             peer.disconnected.connect(self._disconnected)
             self._input = b""
-            self._deadline = perf_counter() + 1.5
-            self._set_status("Checking the ESP32 firmware…")
-            self._write(b"?\n")
+            self._probe_command = b"? LIFT\n"
+            now = perf_counter()
+            self._deadline = now + HANDSHAKE_TIMEOUT
+            self._set_status("ESP32 linked over TCP. Waiting for the firmware reply…")
+            self._probe(now)
+
+    def _probe(self, now):
+        self._next_probe = now + HANDSHAKE_RETRY
+        self._write(self._probe_command)
 
     def _read(self):
         if self.peer is None or self.sender() is not self.peer:
@@ -75,18 +90,24 @@ class RobotLink(QObject):
         while b"\n" in self._input:
             line, self._input = self._input.split(b"\n", 1)
             line = line.rstrip(b"\r")
-            if line == b"READY 1" and not self.ready:
-                self.ready = True
-                self._deadline = 0.0
-                self._set_status("ESP32 connected")
+            if line in (b"READY 1", b"READY 1 LIFT"):
+                if not self.ready:
+                    self.supports_lift = line == b"READY 1 LIFT"
+                    self.ready = True
+                    self._deadline = 0.0
+                    self._set_status("ESP32 connected · lift available" if self.supports_lift else "ESP32 connected")
+            elif line == b"ERR" and not self.ready:
+                if self._probe_command == b"? LIFT\n":
+                    self._probe_command = b"?\n"
+                    self._probe(perf_counter())
             elif line.startswith(b"DONE ") and self.ready:
                 if self.pending is not None and line == f"DONE {self.pending}".encode():
-                    finished = self.pending
-                    self.pending = None
-                    self._deadline = 0.0
-                    self.completed.emit(finished)
+                    self._finish_move()
             elif line != b"":
-                self._fail("The ESP32 returned an invalid motion response.")
+                if self.ready:
+                    self._fail("The ESP32 returned an invalid motion response.")
+                else:
+                    self._fail("The ESP32 returned an unexpected firmware reply.")
                 return
         if len(self._input) > 64:
             self._fail("The ESP32 returned an invalid motion response.")
@@ -102,15 +123,24 @@ class RobotLink(QObject):
         if not self.ready or self.pending is not None:
             return None
         code = MOTOR_CODES.get(pulse.direction)
-        if code is None or not 1 <= pulse.ms <= MAX_MOVE_MS:
+        lift = pulse.direction in LIFT_DIRECTIONS
+        if lift and not self.supports_lift:
+            return None
+        limit = MAX_LIFT_MS if lift else MAX_MOVE_MS
+        if code is None or not 1 <= pulse.ms <= limit:
             raise ValueError("Invalid motor pulse.")
         move_id = self._next_id
         self._next_id = move_id % 0xFFFFFFFF + 1
         self.pending = move_id
-        self._deadline = perf_counter() + pulse.ms / 1000 + 0.4
+        self._deadline = perf_counter() + pulse.ms / 1000 + MOVE_GRACE_SECONDS
         if self._write(f"{code} {pulse.ms} {move_id}\n".encode("ascii")):
             return move_id
         return None
+
+    def _finish_move(self):
+        finished, self.pending = self.pending, None
+        self._deadline = 0.0
+        self.completed.emit(finished)
 
     def stop(self):
         self.pending = None
@@ -126,6 +156,7 @@ class RobotLink(QObject):
         peer, self.peer = self.peer, None
         was_ready = self.ready
         self.ready = False
+        self.supports_lift = False
         self.pending = None
         self._deadline = 0.0
         self._input = b""

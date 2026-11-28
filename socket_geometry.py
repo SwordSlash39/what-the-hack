@@ -129,7 +129,7 @@ def estimate_range(plate, selected, intrinsics, camera_height=None, tilt=0.0):
 
 
 def ground_position(plate, selected, intrinsics, frame_size, tilt):
-    """Return steering angle and level distance to the selected socket."""
+    """Return steering angle, level distance and height relative to the lens."""
     x, y, depth = _camera_position(plate, selected, intrinsics)
     pitch = radians(tilt)
     forward = depth * cos(pitch) + y * sin(pitch)
@@ -140,7 +140,8 @@ def ground_position(plate, selected, intrinsics, frame_size, tilt):
     center_y = (height / 2 - intrinsics[1, 2]) / intrinsics[1, 1]
     center_forward = cos(pitch) + center_y * sin(pitch)
     bearing = degrees(atan2(x, forward) - atan2(center_x, center_forward))
-    return bearing, hypot(x, forward) * DISTANCE_SCALE
+    height = depth * sin(pitch) - y * cos(pitch)
+    return bearing, hypot(x, forward) * DISTANCE_SCALE, height * DISTANCE_SCALE
 
 
 def _slots(gray):

@@ -6,16 +6,17 @@ from time import perf_counter
 
 import cv2
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import QAbstractSpinBox, QFrame, QHBoxLayout, QPushButton, QSpinBox, QVBoxLayout
+from PySide6.QtWidgets import QAbstractSpinBox, QCheckBox, QFrame, QHBoxLayout, QPushButton, QSpinBox, QVBoxLayout
 
 from app import label, main
 from fisheye_app import FISHEYE_STYLE, FisheyeTracker
-from robot_drive import Approach, DriveSettings, Observation
+from robot_drive import Approach, DriveSettings, LIFT_TOLERANCE_CM, Observation, Pulse
 from robot_link import RobotLink
 from socket_geometry import ground_position
 
 
 MAX_FRAME_AGE = 0.65
+FORWARD_BEARING_LIMIT = 9.0
 ROBOT_STYLE = FISHEYE_STYLE + """
 QPushButton#stopRobot {
     background: #723a39; border-color: #b77571; color: #fff1ee; font-weight: 700;
@@ -57,13 +58,32 @@ class RobotTracker(FisheyeTracker):
         layout.addWidget(self.drive_status)
 
         self.standoff = self._drive_input(30, 300, 50, " cm", "Minimum estimated floor distance to the socket.")
-        self.speed = self._drive_input(5, 150, 25, " cm/s", "Measure how far the robot drives in one second.")
-        self.turn_rate = self._drive_input(20, 360, 90, "°/s", "Measure how far the robot rotates in one second.")
+        self.speed = self._drive_input(5, 150, 25, " cm/s", "Starting speed. Updated from fresh camera detections during the approach.")
+        self.turn_rate = self._drive_input(20, 360, 90, "°/s", "Starting turn rate. Left and right are updated separately during the approach.")
         fields = QHBoxLayout()
         fields.addLayout(self._input("Stop distance", self.standoff), 1)
         fields.addLayout(self._input("Drive speed", self.speed), 1)
         fields.addLayout(self._input("Turn speed", self.turn_rate), 1)
         layout.addLayout(fields)
+
+        lift = QHBoxLayout()
+        self.align_lift = QCheckBox("Align height first")
+        self.align_lift.setChecked(True)
+        self.align_lift.setToolTip("Use camera feedback to align the lift before turning or driving.")
+        self.lift_offset = self._drive_input(
+            -100, 100, 0, " cm", "Height of the tool center relative to the lens. Positive means the tool is above the lens.",
+        )
+        self.lift_up = QPushButton("Lift up")
+        self.lift_down = QPushButton("Lift down")
+        self.lift_up.clicked.connect(lambda: self._jog_lift("up"))
+        self.lift_down.clicked.connect(lambda: self._jog_lift("down"))
+        lift.addWidget(self.align_lift, 1)
+        lift.addLayout(self._input("Tool offset", self.lift_offset), 1)
+        lift.addWidget(self.lift_up)
+        lift.addWidget(self.lift_down)
+        layout.addLayout(lift)
+        self.lift_detail = label("Height alignment requires a visible faceplate.", "muted", wrap=True)
+        layout.addWidget(self.lift_detail)
 
         buttons = QHBoxLayout()
         self.start_drive = QPushButton("Start approach")
@@ -81,8 +101,10 @@ class RobotTracker(FisheyeTracker):
         self.preview_column.addWidget(card)
 
         self.port.currentIndexChanged.connect(self._settings_changed)
-        for control in (self.camera_height, self.camera_tilt, self.standoff, self.speed, self.turn_rate):
+        self.align_lift.toggled.connect(self._settings_changed)
+        for control in (self.camera_height, self.camera_tilt, self.standoff, self.speed, self.turn_rate, self.lift_offset):
             control.valueChanged.connect(self._settings_changed)
+        self.lift_offset.valueChanged.connect(self.redisplay)
 
     @staticmethod
     def _drive_input(minimum, maximum, initial, unit, description):
@@ -101,7 +123,12 @@ class RobotTracker(FisheyeTracker):
         self._enable_start()
 
     def _enable_start(self):
-        self.start_drive.setEnabled(self.link.ready and self.running and self.approach is None)
+        idle = self.link.ready and self.approach is None and self.motion is None and self.link.pending is None
+        self.start_drive.setEnabled(idle and self.running)
+        self.align_lift.setEnabled(self.link.supports_lift)
+        self.lift_offset.setEnabled(self.link.supports_lift)
+        self.lift_up.setEnabled(idle and self.link.supports_lift)
+        self.lift_down.setEnabled(idle and self.link.supports_lift)
 
     def _disarm(self, message, *, send_stop=True):
         self.approach = None
@@ -114,6 +141,16 @@ class RobotTracker(FisheyeTracker):
     def _operator_stop(self):
         self._disarm("Approach stopped.")
 
+    def _jog_lift(self, direction):
+        if not self.link.supports_lift or self.approach is not None or self.motion is not None:
+            return
+        pulse = Pulse(direction, 60 if direction == "up" else 40)
+        move_id = self.link.move(pulse)
+        if move_id is not None:
+            self.motion = (move_id, pulse)
+            self.drive_status.setText(f"Jogging lift {direction}…")
+            self._enable_start()
+
     def _settings_changed(self):
         if self.approach is not None:
             self._disarm("Settings changed. Start the approach again when ready.")
@@ -121,13 +158,14 @@ class RobotTracker(FisheyeTracker):
     def _reset_prediction(self):
         self._settings_changed()
         super()._reset_prediction()
+        self.lift_detail.setText("Height alignment requires a visible faceplate.")
 
     def configure_lens(self):
         self._settings_changed()
         super().configure_lens()
 
     def _link_fault(self, message):
-        if self.approach is not None:
+        if self.approach is not None or self.motion is not None:
             self._disarm(message, send_stop=False)
 
     def _fresh_prediction(self, now):
@@ -157,17 +195,36 @@ class RobotTracker(FisheyeTracker):
         )
         if position is None or not all(isfinite(value) for value in position):
             return None
-        return Observation(*position, tracked=prediction.tracked)
+        bearing, distance, height = position
+        return Observation(bearing, distance, prediction.tracked, height - self.lift_offset.value())
+
+    def show_prediction(self, prediction):
+        if self.displayed == ("prediction", prediction.job.frame.sequence):
+            return
+        super().show_prediction(prediction)
+        observation = self._observation(prediction)
+        if observation is None or observation.tracked:
+            self.lift_detail.setText("Height alignment requires a visible faceplate.")
+        else:
+            error = observation.height_error
+            if abs(error) <= LIFT_TOLERANCE_CM:
+                self.lift_detail.setText("Tool and socket heights aligned.")
+            else:
+                direction = "up" if error > 0 else "down"
+                self.lift_detail.setText(f"Lift {direction} ≈ {abs(error):.1f} cm to align.")
 
     def _start_approach(self):
-        if not self.link.ready or self.approach is not None:
+        if not self.link.ready or self.approach is not None or self.motion is not None:
             return
         prediction = self._fresh_prediction(perf_counter())
         observation = self._observation(prediction) if prediction is not None else None
         if observation is None or observation.tracked:
             self.drive_status.setText("Wait for YOLO to detect the complete faceplate before starting.")
             return
-        settings = DriveSettings(self.standoff.value(), self.speed.value(), self.turn_rate.value())
+        settings = DriveSettings(
+            self.standoff.value(), self.speed.value(), self.turn_rate.value(),
+            lift_enabled=self.link.supports_lift and self.align_lift.isChecked(),
+        )
         self.approach = Approach(observation, settings)
         self.last_sequence = 0
         self.frames_after = 0.0
@@ -180,7 +237,11 @@ class RobotTracker(FisheyeTracker):
         pulse = self.motion[1]
         self.motion = None
         self.frames_after = perf_counter()
-        self.approach.completed(pulse, self.frames_after)
+        if self.approach is None:
+            self.drive_status.setText("Lift jog ended.")
+            self._enable_start()
+        else:
+            self.approach.completed(pulse, self.frames_after)
 
     def tick(self):
         super().tick()
@@ -210,17 +271,30 @@ class RobotTracker(FisheyeTracker):
             if decision.pulse is not None:
                 move_id = self.link.move(decision.pulse)
                 if move_id is not None:
+                    self.approach.started(decision.pulse, observation)
                     self.motion = (move_id, decision.pulse)
 
     def _check_forward(self, observation, now):
         if not self.approach.matches_target(observation):
-            self.motion = None
-            self.frames_after = now
-            self.link.stop()
-            if self.approach is not None:
-                self.drive_status.setText("Socket lost. Pausing forward motion to recover.")
-        elif not observation.tracked and observation.distance <= self.approach.settings.standoff + 2:
-            self._disarm("Reached the estimated stop distance.")
+            message = "Socket lost. Pausing forward motion to recover."
+        elif observation.tracked:
+            return
+        elif observation.distance <= self.approach.settings.standoff + 2:
+            if not self.approach.settings.lift_enabled:
+                self._disarm("Reached the estimated stop distance.")
+                return
+            message = "At stop distance. Checking final alignment."
+        elif self.approach.settings.lift_enabled and abs(observation.height_error) > LIFT_TOLERANCE_CM + 1:
+            message = "Socket height changed. Pausing to align the lift."
+        elif abs(observation.bearing) > FORWARD_BEARING_LIMIT:
+            message = "Socket moved off center. Pausing to realign."
+        else:
+            return
+        self.motion = None
+        self.frames_after = now
+        self.link.stop()
+        if self.approach is not None:
+            self.drive_status.setText(message)
 
     def closeEvent(self, event):
         self.timer.stop()

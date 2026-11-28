@@ -1,4 +1,5 @@
 #include <WiFi.h>
+#include <cstring>
 
 #if !__has_include("control_wifi.h")
 #error "Copy control_wifi.example.h to control_wifi.h and set your hotspot credentials."
@@ -14,9 +15,13 @@ int m1r1 = 6;
 int m1r2 = 7;
 int m2r1 = 12;
 int m2r2 = 13;
+const int liftPin1 = 48;
+const int liftPin2 = 47;
 
 const uint32_t NUDGE_MS = 200;
 const uint32_t MAX_MOVE_MS = 500;
+const uint32_t MAX_LIFT_MS = 160;
+const uint32_t LIFT_NUDGE_MS = 60;
 const uint32_t BRAKE_MS = 30;
 const uint32_t WIFI_RETRY_MS = 15000;
 const uint32_t TCP_RETRY_MS = 1000;
@@ -95,9 +100,17 @@ void right(uint32_t durationMs) {
   timeMovement(durationMs);
 }
 
+void moveLift(bool up, uint32_t durationMs) {
+  digitalWrite(liftPin1, up ? LOW : HIGH);
+  digitalWrite(liftPin2, up ? HIGH : LOW);
+  timeMovement(durationMs);
+}
+
 void stopp() {
   mstop(1);
   mstop(2);
+  digitalWrite(liftPin1, HIGH);
+  digitalWrite(liftPin2, HIGH);
   if (activeMs) lastStopAt = millis();
   activeMs = 0;
   pendingDirection = 0;
@@ -119,6 +132,8 @@ void serviceMovement() {
     case 'B': back(pendingMs); break;
     case 'L': left(pendingMs); break;
     case 'R': right(pendingMs); break;
+    case 'U': moveLift(true, pendingMs); break;
+    case 'D': moveLift(false, pendingMs); break;
   }
 }
 
@@ -136,19 +151,22 @@ bool readNumber(const char *&p, uint32_t &value, uint32_t limit) {
 bool handleCommand(const char *line) {
   char command = *line;
   const char *p = line + 1;
-  if ((command == 'S' || command == '?') && !*p) {
+  bool liftCheck = command == '?' && std::strcmp(p, " LIFT") == 0;
+  if (((command == 'S' || command == '?') && !*p) || liftCheck) {
     stopp();
     if (command == '?') {
-      client.print("READY 1\n");
-      Serial.println("[TCP] READY 1 sent");
+      client.print(liftCheck ? "READY 1 LIFT\n" : "READY 1\n");
+      Serial.println(liftCheck ? "[TCP] READY 1 LIFT sent" : "[TCP] READY 1 sent");
     }
     return true;
   }
-  if (command != 'F' && command != 'B' && command != 'L' && command != 'R') return false;
+  bool lift = command == 'U' || command == 'D';
+  if (!lift && command != 'F' && command != 'B' && command != 'L' && command != 'R') return false;
 
-  uint32_t durationMs = NUDGE_MS;
+  uint32_t durationMs = lift ? LIFT_NUDGE_MS : NUDGE_MS;
+  uint32_t limit = lift ? MAX_LIFT_MS : MAX_MOVE_MS;
   uint32_t id = 0;
-  if (*p && (*p++ != ' ' || !readNumber(p, durationMs, MAX_MOVE_MS))) return false;
+  if (*p && (*p++ != ' ' || !readNumber(p, durationMs, limit))) return false;
   if (*p && (*p++ != ' ' || !readNumber(p, id, UINT32_MAX))) return false;
   if (*p) return false;
 
@@ -166,6 +184,8 @@ void setup() {
   pinMode(m1r2, OUTPUT);
   pinMode(m2r1, OUTPUT);
   pinMode(m2r2, OUTPUT);
+  pinMode(liftPin1, OUTPUT);
+  pinMode(liftPin2, OUTPUT);
 
   stopp();
 
