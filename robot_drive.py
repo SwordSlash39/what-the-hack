@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from math import isfinite
 
 
-MAX_MOVE_MS = 2000  # Also enforced by control.ino.
+MAX_MOVE_MS = 2000  # Compatible with earlier timed firmware that capped drive pulses at 2000 ms.
 MAX_LIFT_MS = 160  # Also enforced by control.ino.
 LIFT_DIRECTIONS = ("up", "down")
 MIN_FORWARD_MS = 40
@@ -13,7 +13,6 @@ ALIGNMENT_TOLERANCE = 3.5
 LIFT_TOLERANCE_CM = 2.0
 MAX_LIFT_ATTEMPTS = 4
 MAX_ALIGNMENT_TURNS = 6
-MAX_FORWARD_ATTEMPTS = 3
 MAX_APPROACH_MOVES = 32
 LOOK_SECONDS = 0.16
 REACQUIRE_SECONDS = 0.36
@@ -88,8 +87,6 @@ class Approach:
         self.search_step = 0
         self.look_until = 0.0
         self.lost_since = None
-        self.progress_distance = first.distance
-        self.forward_attempts = 0
         self.turn_attempts = 0
         self.last_turn = None
         self.total_moves = 0
@@ -115,7 +112,6 @@ class Approach:
             self.last_lift = pulse.direction
         elif pulse.direction == "forward":
             self.allow_closer = True
-            self.forward_attempts += 1
             self.turn_attempts = 0
             self.last_turn = None
         elif not pulse.scanning:
@@ -123,6 +119,8 @@ class Approach:
             self.last_turn = pulse.direction
 
     def completed(self, pulse, now):
+        if self.final_lift_remaining is not None and pulse.direction == "up":
+            self.final_lift_remaining -= pulse.ms
         self.expected_bearing -= pulse.rotation
         self.bearing_tolerance = 18 + min(36, 0.9 * abs(pulse.rotation))
         if self.before_move is not None and not pulse.scanning:
@@ -158,6 +156,8 @@ class Approach:
                 self.turn_rates[pulse.direction] = _updated_rate(current, degrees / seconds, 12, 420)
 
     def decide(self, observation, now):
+        if self.final_lift_remaining == 0:
+            return Decision("Final camera-to-plug lift completed.", finished=True)
         matched = self.matches_target(observation)
         if (not self.settings.lift_enabled and matched and not observation.tracked
                 and observation.distance <= self.settings.standoff + 2):
@@ -166,11 +166,7 @@ class Approach:
             return Decision("Approach move limit reached. Robot stopped.", finished=True)
         if matched and not observation.tracked:
             if self.final_lift_remaining is not None:
-                if self.final_lift_remaining <= 0:
-                    return Decision("Final camera-to-plug lift completed.", finished=True)
-                ms = min(MAX_LIFT_MS, self.final_lift_remaining)
-                self.final_lift_remaining -= ms
-                return Decision(f"Final lift offset: {ms} ms ({self.final_lift_remaining} ms remaining)", Pulse("up", ms))
+                return self._final_lift()
             self._learn(observation)
             self.expected_bearing, self.expected_distance = observation.bearing, observation.distance
             self.bearing_tolerance = 18.0
@@ -178,20 +174,27 @@ class Approach:
             self.search_side = 1 if observation.bearing >= 0 else -1
             self.search_step = 0
             self.lost_since = None
-            if self.settings.lift_enabled and observation.distance <= self.settings.standoff + 2 and abs(observation.bearing) <= ALIGNMENT_TOLERANCE:
+            if self.settings.lift_enabled:
                 error = observation.height_error
                 if error is None or not isfinite(error):
                     return Decision("Socket height unavailable. Stopped.", finished=True)
-                if abs(error) > LIFT_TOLERANCE_CM:
+                self.lift_aligned = abs(error) <= LIFT_TOLERANCE_CM
+                if not self.lift_aligned:
                     return self._align_lift(error)
-                self.final_lift_remaining = self.settings.lift_extra_ms
-                return self.decide(observation, now)
+                self.lift_attempts = 0
+                self.best_lift_error = float("inf")
+                self.last_lift = None
+                if (self.settings.lift_extra_ms > 0 and observation.distance <= self.settings.standoff + 2
+                        and abs(observation.bearing) <= ALIGNMENT_TOLERANCE):
+                    self.final_lift_remaining = self.settings.lift_extra_ms
+                    return self._final_lift()
             return self._approach(observation)
 
         if self.lost_since is None:
             self.lost_since = now
         if now - self.lost_since < REACQUIRE_SECONDS:
-            if (self.lift_aligned and matched and abs(observation.bearing) > ALIGNMENT_TOLERANCE
+            if (self.final_lift_remaining is None and self.lift_aligned and matched
+                    and abs(observation.bearing) > ALIGNMENT_TOLERANCE
                     and observation.distance > self.settings.standoff + 10):
                 self.expected_bearing = observation.bearing
                 return self._align(observation.bearing, tracked=True)
@@ -207,6 +210,10 @@ class Approach:
         self.search_step += 1
         pulse = _turn(angle, self.turn_rates["right" if angle > 0 else "left"], scanning=True)
         return Decision(f"Searching · turn {pulse.direction} for {pulse.ms} ms", pulse)
+
+    def _final_lift(self):
+        ms = min(MAX_LIFT_MS, self.final_lift_remaining)
+        return Decision(f"Final lift offset: {ms} ms ({self.final_lift_remaining} ms remaining)", Pulse("up", ms))
 
     def _align_lift(self, error):
         magnitude = abs(error)
@@ -236,12 +243,6 @@ class Approach:
             if abs(observation.bearing) > ALIGNMENT_TOLERANCE:
                 return self._align(observation.bearing)
             return Decision("Reached the estimated stop distance and aligned with the socket.", finished=True)
-        required_progress = min(6, max(1.5, (self.progress_distance - self.settings.standoff) * 0.2))
-        if observation.distance <= self.progress_distance - required_progress:
-            self.progress_distance = observation.distance
-            self.forward_attempts = 0
-        elif self.forward_attempts >= MAX_FORWARD_ATTEMPTS:
-            return Decision("Distance is not decreasing. Approach stopped.", finished=True)
         if abs(observation.bearing) > ALIGNMENT_TOLERANCE:
             return self._align(observation.bearing)
         ms = _duration(remaining / 2, self.speed, MIN_FORWARD_MS)

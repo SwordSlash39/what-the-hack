@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QApplication, QAbstractSpinBox, QCheckBox, QFrame,
 
 from app import label, main
 from fisheye_app import FISHEYE_STYLE, FisheyeTracker
-from robot_drive import Approach, DriveSettings, LIFT_TOLERANCE_CM, Observation, Pulse
+from robot_drive import Approach, DriveSettings, LIFT_DIRECTIONS, LIFT_TOLERANCE_CM, MAX_MOVE_MS, Observation, Pulse
 from robot_link import RobotLink
 from socket_geometry import ground_position
 
@@ -19,7 +19,6 @@ from socket_geometry import ground_position
 MAX_FRAME_AGE = 0.65
 FORWARD_BEARING_LIMIT = 9.0
 AUTO_MIN_PULSE_MS = 800  # Avoid very short motor starts; never overrides an emergency stop.
-AUTO_MAX_PULSE_MS = 3000  # Requires matching ESP32 firmware MAX_MOVE_MS.
 AUTO_FAR_DISTANCE_CM = 200  # At or beyond this distance, use the longest pulse.
 AUTO_MAX_FORWARD_MS = 20000  # Maximum forward travel per activation; re-arm manually.
 AUTO_MAX_TURN_MS = 6000
@@ -42,9 +41,6 @@ class RobotTracker(FisheyeTracker):
         self.frames_after = 0.0
         self.last_sequence = 0
         self.held_direction = None
-        self.auto_waiting = False
-        self.auto_retry_at = 0.0
-        self.auto_last_attempt = 0.0
         self.auto_forward_ms = 0
         self.auto_turn_ms = 0
         self.auto_last_frame = -1
@@ -73,7 +69,7 @@ class RobotTracker(FisheyeTracker):
         layout.addWidget(self.robot_status)
         layout.addWidget(self.drive_status)
 
-        self.standoff = self._drive_input(0, 300, 0, " cm", "Estimated floor distance, not physical clearance. Calibrate carefully; use Stop/Esc if too close.")
+        self.standoff = self._drive_input(0, 300, 0, " cm", "Estimated floor distance. Automatic approach uses at least 10 cm.")
         self.speed = self._drive_input(5, 150, 10, " cm/s", "Starting speed. Updated from fresh camera detections during the approach.")
         self.turn_rate = self._drive_input(20, 360, 90, "°/s", "Starting turn rate. Left and right are updated separately during the approach.")
         fields = QHBoxLayout()
@@ -83,9 +79,9 @@ class RobotTracker(FisheyeTracker):
         layout.addLayout(fields)
 
         lift = QHBoxLayout()
-        self.align_lift = QCheckBox("Align height at stop distance")
+        self.align_lift = QCheckBox("Align height first")
         self.align_lift.setChecked(True)
-        self.align_lift.setToolTip("Align camera to the socket earth pinhole after approaching, then apply the extra lift offset.")
+        self.align_lift.setToolTip("Align height from the socket detection before turning or driving.")
         self.lift_offset = self._drive_input(
             -100, 100, 0, " cm", "Height of the tool center relative to the lens. Positive means the tool is above the lens.",
         )
@@ -98,7 +94,7 @@ class RobotTracker(FisheyeTracker):
         lift.addWidget(self.lift_up)
         lift.addWidget(self.lift_down)
         layout.addLayout(lift)
-        self.extra_lift = self._drive_input(0, 2000, 400, " ms", "Extra upward lift after camera reaches the earth pinhole height. Tune for the plug below the camera.")
+        self.extra_lift = self._drive_input(0, 2000, 400, " ms", "Optional upward lift at the stop distance, after the socket is aligned.")
         offset_row = QHBoxLayout()
         offset_row.addLayout(self._input("Extra lift after alignment", self.extra_lift), 1)
         offset_row.addWidget(label("Hold arrow keys to drive manually; release to stop.", "muted", wrap=True), 2)
@@ -117,7 +113,7 @@ class RobotTracker(FisheyeTracker):
         self.stop_shortcut = QShortcut(QKeySequence("Escape"), self)
         self.stop_shortcut.activated.connect(self._operator_stop)
         self.keep_approaching = QCheckBox("Keep auto approach on")
-        self.keep_approaching.setToolTip("Virtual held arrow: continuously steer toward a freshly detected socket. Stops if tracking is lost or travel limit is reached.")
+        self.keep_approaching.setToolTip("Begin as soon as the camera detects the socket. Uses height-first alignment when enabled.")
         self.keep_approaching.toggled.connect(self._auto_toggled)
         buttons.addWidget(self.keep_approaching)
         buttons.addWidget(self.start_drive, 1)
@@ -148,38 +144,36 @@ class RobotTracker(FisheyeTracker):
         self._enable_start()
 
     def _enable_start(self):
-        idle = self.link.ready and self.approach is None and self.motion is None and self.link.pending is None
-        self.start_drive.setEnabled(idle and self.running and self.held_direction is None and not self.auto_waiting)
+        idle = (self.link.ready and self.approach is None and self.motion is None and self.link.pending is None
+                and self.held_direction is None and not self.keep_approaching.isChecked())
+        self.start_drive.setEnabled(idle and self.running)
         self.align_lift.setEnabled(self.link.supports_lift)
         self.lift_offset.setEnabled(self.link.supports_lift)
         self.lift_up.setEnabled(idle and self.link.supports_lift)
         self.lift_down.setEnabled(idle and self.link.supports_lift)
 
     def _disarm(self, message, *, send_stop=True):
-        self.auto_waiting = False
+        signals_blocked = self.keep_approaching.blockSignals(True)
+        self.keep_approaching.setChecked(False)
+        self.keep_approaching.blockSignals(signals_blocked)
         self.approach = None
         self.motion = None
+        self.held_direction = None
         if send_stop:
             self.link.stop()
         self.drive_status.setText(message)
         self._enable_start()
 
     def _operator_stop(self):
-        self.keep_approaching.setChecked(False)
-        self.held_direction = None
         self._disarm("Robot stopped.")
 
     def _auto_toggled(self, checked):
-        self.auto_waiting = False
         if not checked:
-            self.link.stop()
-            self.motion = None
-            self._enable_start()
+            self._disarm("Auto approach stopped.")
             return
         if not self.link.ready or not self.running:
-            self.keep_approaching.setChecked(False)
+            self._disarm("Start the camera and connect the ESP32 before enabling auto approach.")
             return
-        # Continuous mode is a virtual held arrow, not repeated Start approach calls.
         self.approach = None
         self.motion = None
         self.link.stop()
@@ -188,10 +182,10 @@ class RobotTracker(FisheyeTracker):
         self.auto_turn_ms = 0
         self.auto_last_frame = -1
         self.drive_status.setText("Auto steering active: looking for socket...")
+        self._enable_start()
 
     def _auto_steer(self, now):
         if not self.link.ready or not self.running:
-            self.keep_approaching.setChecked(False)
             self._disarm("Auto stopped: camera or ESP32 disconnected.")
             return
         prediction = self._fresh_prediction(now)
@@ -211,37 +205,33 @@ class RobotTracker(FisheyeTracker):
         if abs(observation.bearing) > FORWARD_BEARING_LIMIT:
             direction = "left" if observation.bearing < 0 else "right"
             if self.auto_turn_ms >= AUTO_MAX_TURN_MS:
-                self.keep_approaching.setChecked(False)
                 self._disarm("Auto stopped: turning travel limit reached.")
                 return
             duration = min(
-                max(AUTO_MIN_PULSE_MS, int(abs(observation.bearing) / 35.0 * AUTO_MAX_PULSE_MS)),
-                AUTO_MAX_PULSE_MS, AUTO_MAX_TURN_MS - self.auto_turn_ms,
+                max(AUTO_MIN_PULSE_MS, int(abs(observation.bearing) / 35.0 * MAX_MOVE_MS)),
+                MAX_MOVE_MS, AUTO_MAX_TURN_MS - self.auto_turn_ms,
             )
         else:
             direction = "forward"
-            if observation.distance <= max(MIN_SAFE_CLEARANCE_CM, self.standoff.value()):
-                self.keep_approaching.setChecked(False)
+            stop_distance = max(MIN_SAFE_CLEARANCE_CM, self.standoff.value())
+            if observation.distance <= stop_distance:
                 self._disarm("Auto stopped: estimated clearance reached.")
                 return
             if self.auto_forward_ms >= AUTO_MAX_FORWARD_MS:
-                self.keep_approaching.setChecked(False)
                 self._disarm("Auto stopped: forward travel limit reached.")
                 return
             # Scale from the minimum pulse near the stopping distance to the
             # firmware's maximum pulse when the socket is far away.
-            remaining_cm = max(0.0, observation.distance - self.standoff.value())
-            fraction = min(1.0, remaining_cm / max(1.0, AUTO_FAR_DISTANCE_CM - self.standoff.value()))
+            remaining_cm = observation.distance - stop_distance
+            fraction = min(1.0, remaining_cm / max(1.0, AUTO_FAR_DISTANCE_CM - stop_distance))
             distance_timing_ms = round(1000.0 * remaining_cm / max(1.0, self.speed.value()))
-            requested_ms = min(AUTO_MAX_PULSE_MS, max(AUTO_MIN_PULSE_MS,
-                min(distance_timing_ms, round(AUTO_MIN_PULSE_MS + fraction * (AUTO_MAX_PULSE_MS - AUTO_MIN_PULSE_MS)))))
+            requested_ms = min(MAX_MOVE_MS, max(AUTO_MIN_PULSE_MS,
+                min(distance_timing_ms, round(AUTO_MIN_PULSE_MS + fraction * (MAX_MOVE_MS - AUTO_MIN_PULSE_MS)))))
             duration = min(requested_ms, AUTO_MAX_FORWARD_MS - self.auto_forward_ms)
             if duration < AUTO_MIN_PULSE_MS:
-                self.keep_approaching.setChecked(False)
                 self._disarm("Auto stopped: remaining travel budget is shorter than minimum motor pulse.")
                 return
         if duration < AUTO_MIN_PULSE_MS:
-            self.keep_approaching.setChecked(False)
             self._disarm("Auto stopped: movement budget exhausted.")
             return
         pulse = Pulse(direction, duration)
@@ -254,25 +244,9 @@ class RobotTracker(FisheyeTracker):
                 self.auto_turn_ms += duration
             self.drive_status.setText(f"Auto {direction}: {duration} ms (camera-guided)")
 
-    def _retry_or_stop(self, message):
-        # A missing detection or stalled detector is not a reason to turn off
-        # continuous mode. Wait without moving until a fresh detection returns.
-        transient = ("Socket lost" in message or "feed stalled" in message)
-        if transient and self.keep_approaching.isChecked() and self.link.ready and self.running:
-            self.link.stop()
-            self.approach = None
-            self.motion = None
-            self.auto_waiting = True
-            self.auto_retry_at = perf_counter() + 0.35
-            self.drive_status.setText("Auto: waiting for a fresh socket detection...")
-            return
-        # Never automatically restart after hitting distance, motion, or
-        # alignment safety limits.
-        self.keep_approaching.setChecked(False)
-        self._disarm(message)
-
     def _jog_lift(self, direction):
-        if not self.link.supports_lift or self.approach is not None or self.motion is not None:
+        if (not self.link.supports_lift or self.approach is not None or self.motion is not None
+                or self.held_direction is not None or self.keep_approaching.isChecked()):
             return
         pulse = Pulse(direction, 60 if direction == "up" else 40)
         move_id = self.link.move(pulse)
@@ -282,8 +256,7 @@ class RobotTracker(FisheyeTracker):
             self._enable_start()
 
     def _settings_changed(self):
-        if self.approach is not None:
-            self.keep_approaching.setChecked(False)
+        if self.approach is not None or self.keep_approaching.isChecked():
             self._disarm("Settings changed. Start the approach again when ready.")
 
     def _reset_prediction(self):
@@ -296,8 +269,8 @@ class RobotTracker(FisheyeTracker):
         super().configure_lens()
 
     def _link_fault(self, message):
-        if self.approach is not None or self.motion is not None or self.auto_waiting:
-            self.keep_approaching.setChecked(False)
+        if (self.approach is not None or self.motion is not None or self.held_direction is not None
+                or self.keep_approaching.isChecked()):
             self._disarm(message, send_stop=False)
 
     def _fresh_prediction(self, now):
@@ -345,6 +318,9 @@ class RobotTracker(FisheyeTracker):
                 direction = "up" if error > 0 else "down"
                 self.lift_detail.setText(f"Lift {direction} ≈ {abs(error):.1f} cm to align.")
 
+    def _lift_enabled(self):
+        return self.link.supports_lift and self.align_lift.isChecked()
+
     def _start_approach(self):
         if not self.link.ready or self.approach is not None or self.motion is not None:
             return
@@ -354,11 +330,10 @@ class RobotTracker(FisheyeTracker):
             self.drive_status.setText("Auto: waiting for a fresh complete socket detection...")
             return
         settings = DriveSettings(
-            self.standoff.value(), self.speed.value(), self.turn_rate.value(),
-            lift_enabled=self.link.supports_lift and self.align_lift.isChecked(),
+            max(MIN_SAFE_CLEARANCE_CM, self.standoff.value()), self.speed.value(), self.turn_rate.value(),
+            lift_enabled=self._lift_enabled(),
             lift_extra_ms=self.extra_lift.value(),
         )
-        self.auto_waiting = False
         self.approach = Approach(observation, settings)
         self.last_sequence = 0
         self.frames_after = 0.0
@@ -372,7 +347,7 @@ class RobotTracker(FisheyeTracker):
         self.motion = None
         self.frames_after = perf_counter()
         if self.approach is None:
-            if self.held_direction is None:
+            if self.held_direction is None and not self.keep_approaching.isChecked():
                 self.drive_status.setText("Manual movement stopped.")
             self._enable_start()
         else:
@@ -393,28 +368,19 @@ class RobotTracker(FisheyeTracker):
                     self.motion = (move_id, pulse)
             return
         if self.keep_approaching.isChecked():
-            self._auto_steer(now)
-            return
-        if self.auto_waiting:
             if not self.link.ready or not self.running:
-                self.keep_approaching.setChecked(False)
                 self._disarm("Auto approach stopped: disconnected or camera stopped.")
                 return
-            if now >= self.auto_retry_at and self.motion is None and self.link.pending is None:
-                prediction = self._fresh_prediction(now)
-                observation = self._observation(prediction) if prediction is not None else None
-                if observation is not None and not observation.tracked:
-                    self._start_approach()
-                    if self.approach is not None:
-                        self.auto_waiting = False
-                else:
-                    self.drive_status.setText("Auto: scanning camera for a complete socket...")
-            return
+            if not self._lift_enabled():
+                self._auto_steer(now)
+                return
+            if self.approach is None:
+                self._start_approach()
         if self.approach is None:
             return
         prediction = self._fresh_prediction(now)
         if prediction is None:
-            self._retry_or_stop("Camera or detector feed stalled. Approach stopped.")
+            self._disarm("Camera or detector feed stalled. Approach stopped.")
             return
         frame = prediction.job.frame
         if frame.sequence <= self.last_sequence or frame.captured_at <= self.frames_after:
@@ -424,10 +390,12 @@ class RobotTracker(FisheyeTracker):
         if self.motion is not None:
             if self.motion[1].direction == "forward":
                 self._check_forward(observation, now)
+            elif self.motion[1].direction in LIFT_DIRECTIONS:
+                self._check_lift(observation, now)
             return
         decision = self.approach.decide(observation, now)
         if decision.finished:
-            self._retry_or_stop(decision.status)
+            self._disarm(decision.status)
         else:
             self.drive_status.setText(decision.status)
             if decision.pulse is not None:
@@ -435,6 +403,14 @@ class RobotTracker(FisheyeTracker):
                 if move_id is not None:
                     self.approach.started(decision.pulse, observation)
                     self.motion = (move_id, decision.pulse)
+
+    def _check_lift(self, observation, now):
+        if self.approach.matches_target(observation) and not observation.tracked:
+            return
+        if self.approach.final_lift_remaining is not None:
+            self._disarm("Final lift stopped when the socket left view.")
+        else:
+            self._pause_motion("Socket lost. Pausing height alignment.", now)
 
     def _check_forward(self, observation, now):
         if not self.approach.matches_target(observation):
@@ -452,6 +428,9 @@ class RobotTracker(FisheyeTracker):
             message = "Socket moved off center. Pausing to realign."
         else:
             return
+        self._pause_motion(message, now)
+
+    def _pause_motion(self, message, now):
         self.motion = None
         self.frames_after = now
         self.link.stop()
@@ -466,7 +445,6 @@ class RobotTracker(FisheyeTracker):
             if direction is not None and not event.isAutoRepeat():
                 if event.type() == QEvent.Type.KeyPress:
                     if self.link.ready and self.held_direction != direction:
-                        self.keep_approaching.setChecked(False)
                         self._disarm("Manual arrow control.")
                         self.held_direction = direction
                         self.drive_status.setText(f"Holding {direction}…")
@@ -486,7 +464,6 @@ class RobotTracker(FisheyeTracker):
         QApplication.instance().removeEventFilter(self)
         self.timer.stop()
         self.approach = None
-        self.auto_waiting = False
         self.motion = None
         self.link.close()
         super().closeEvent(event)
