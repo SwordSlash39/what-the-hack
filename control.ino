@@ -1,5 +1,6 @@
 #include <WiFi.h>
 #include <cstring>
+#include <esp32-hal-ledc.h>
 
 #if !__has_include("control_wifi.h")
 #error "Copy control_wifi.example.h to control_wifi.h and set your hotspot credentials."
@@ -17,11 +18,18 @@ int m2r1 = 12;
 int m2r2 = 13;
 const int liftPin1 = 48;
 const int liftPin2 = 47;
+const int servoPin = 9;
+
+const uint32_t SERVO_PWM_HZ = 50;
+const uint8_t SERVO_PWM_BITS = 14;
+const uint32_t SERVO_PERIOD_US = 1000000 / SERVO_PWM_HZ;
+const uint32_t SERVO_LOCKED_US = 544;
+const uint32_t SERVO_OPEN_US = 2400;
 
 const uint32_t NUDGE_MS = 200;
 const uint32_t MAX_MOVE_MS = 3000;
-const uint32_t MAX_LIFT_MS = 160;
-const uint32_t LIFT_NUDGE_MS = 60;
+const uint32_t MAX_LIFT_MS = 1000;
+const uint32_t LIFT_NUDGE_MS = 500;
 const uint32_t BRAKE_MS = 30;
 const uint32_t WIFI_RETRY_MS = 15000;
 const uint32_t TCP_RETRY_MS = 1000;
@@ -34,6 +42,7 @@ uint32_t lastWifiAttempt = 0;
 uint32_t lastTcpAttempt = 0;
 uint32_t lastTcpReport = 0;
 bool hadWifiAddress = false;
+bool servoReady = false;
 uint32_t moveId = 0;
 uint32_t pendingMs = 0;
 char pendingDirection = 0;
@@ -106,6 +115,19 @@ void moveLift(bool up, uint32_t durationMs) {
   timeMovement(durationMs);
 }
 
+bool positionServo(uint32_t pulseUs) {
+  uint32_t duty = ((1UL << SERVO_PWM_BITS) * pulseUs + SERVO_PERIOD_US / 2) / SERVO_PERIOD_US;
+  return ledcWrite(servoPin, duty);
+}
+
+bool lock() {
+  return positionServo(SERVO_LOCKED_US);
+}
+
+bool open() {
+  return positionServo(SERVO_OPEN_US);
+}
+
 void stopp() {
   mstop(1);
   mstop(2);
@@ -149,14 +171,21 @@ bool readNumber(const char *&p, uint32_t &value, uint32_t limit) {
 }
 
 bool handleCommand(const char *line) {
+  if (std::strcmp(line, "LOCK") == 0) return servoReady && lock();
+  if (std::strcmp(line, "OPEN") == 0) return servoReady && open();
+
   char command = *line;
   const char *p = line + 1;
   bool liftCheck = command == '?' && std::strcmp(p, " LIFT") == 0;
-  if (((command == 'S' || command == '?') && !*p) || liftCheck) {
+  bool servoCheck = command == '?' && std::strcmp(p, " LIFT SERVO") == 0;
+  if (((command == 'S' || command == '?') && !*p) || liftCheck || servoCheck) {
     stopp();
     if (command == '?') {
-      client.print(liftCheck ? "READY 1 LIFT\n" : "READY 1\n");
-      Serial.println(liftCheck ? "[TCP] READY 1 LIFT sent" : "[TCP] READY 1 sent");
+      const char *reply = "READY 1";
+      if (servoCheck) reply = servoReady ? "READY 1 LIFT LONG SERVO" : "READY 1 LIFT LONG";
+      else if (liftCheck) reply = "READY 1 LIFT";
+      client.printf("%s\n", reply);
+      Serial.printf("[TCP] %s sent\n", reply);
     }
     return true;
   }
@@ -188,6 +217,8 @@ void setup() {
   pinMode(liftPin2, OUTPUT);
 
   stopp();
+  servoReady = ledcAttach(servoPin, SERVO_PWM_HZ, SERVO_PWM_BITS) && lock();
+  if (!servoReady) Serial.println("[Servo] Could not set the initial lock position");
 
   Serial.println("[Robot] Timed socket control");
   WiFi.mode(WIFI_STA);

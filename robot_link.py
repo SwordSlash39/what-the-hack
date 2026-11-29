@@ -5,15 +5,15 @@ from time import perf_counter
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QTcpServer
 
-from robot_drive import LIFT_DIRECTIONS, MAX_LIFT_MS, MAX_MOVE_MS
+from robot_drive import LEGACY_MAX_LIFT_MS, LIFT_DIRECTIONS, MAX_LIFT_MS, MAX_MOVE_MS
 
 
 PORT = 8080
 HANDSHAKE_TIMEOUT = 5.0
 HANDSHAKE_RETRY = 0.75
-LIFT_PROBE_WINDOW = 1.5
-LIFT_PROBE = b"? LIFT\n"
-STANDARD_PROBE = b"?\n"
+HANDSHAKE_PROBE_WINDOW = 1.5
+HANDSHAKE_PROBES = (b"? LIFT SERVO\n", b"? LIFT\n", b"?\n")
+READY_REPLIES = (b"READY 1", b"READY 1 LIFT", b"READY 1 LIFT LONG", b"READY 1 LIFT LONG SERVO")
 MOVE_GRACE_SECONDS = 0.4
 MOTOR_CODES = {"forward": "L", "backward": "R", "left": "B", "right": "F", "up": "U", "down": "D"}
 
@@ -33,6 +33,8 @@ class RobotLink(QObject):
         self.peer = None
         self.ready = False
         self.supports_lift = False
+        self.supports_servo = False
+        self.supports_long_lift = False
         self.status = ""
         self.pending = None
         self._deadline = 0.0
@@ -76,19 +78,20 @@ class RobotLink(QObject):
             peer.readyRead.connect(self._read)
             peer.disconnected.connect(self._disconnected)
             self._input = b""
-            self._probe_command = LIFT_PROBE
+            self._probe_index = 0
             now = perf_counter()
-            self._lift_probe_deadline = now + LIFT_PROBE_WINDOW
+            self._probe_deadline = now + HANDSHAKE_PROBE_WINDOW
             self._deadline = now + HANDSHAKE_TIMEOUT
             self._set_status("ESP32 linked over TCP. Waiting for the firmware reply…")
             self._probe(now)
 
     def _probe(self, now):
-        if self._probe_command == LIFT_PROBE and now >= self._lift_probe_deadline:
-            self._probe_command = STANDARD_PROBE
-            self._set_status("ESP32 linked over TCP. Trying the standard firmware handshake…")
+        if self._probe_index < len(HANDSHAKE_PROBES) - 1 and now >= self._probe_deadline:
+            self._probe_index += 1
+            self._probe_deadline = now + HANDSHAKE_PROBE_WINDOW
+            self._set_status("ESP32 linked over TCP. Trying a compatible firmware handshake…")
         self._next_probe = now + HANDSHAKE_RETRY
-        self._write(self._probe_command)
+        self._write(HANDSHAKE_PROBES[self._probe_index])
 
     def _read(self):
         if self.peer is None or self.sender() is not self.peer:
@@ -97,23 +100,28 @@ class RobotLink(QObject):
         while b"\n" in self._input:
             line, self._input = self._input.split(b"\n", 1)
             line = line.rstrip(b"\r")
-            if line in (b"READY 1", b"READY 1 LIFT"):
+            if line in READY_REPLIES:
                 if not self.ready:
-                    self.supports_lift = line == b"READY 1 LIFT"
+                    self.supports_lift = line != b"READY 1"
+                    self.supports_long_lift = b"LONG" in line
+                    self.supports_servo = b"SERVO" in line
                     self.ready = True
                     self._deadline = 0.0
-                    self._set_status("ESP32 connected · lift available" if self.supports_lift else "ESP32 connected · drive only")
+                    if self.supports_servo:
+                        self._set_status("ESP32 connected · lift and servo available")
+                    else:
+                        self._set_status("ESP32 connected · lift available" if self.supports_lift else "ESP32 connected · drive only")
             elif line == b"ERR" and not self.ready:
-                if self._probe_command == LIFT_PROBE:
+                if self._probe_index < len(HANDSHAKE_PROBES) - 1:
                     now = perf_counter()
-                    self._lift_probe_deadline = now
+                    self._probe_deadline = now
                     self._probe(now)
             elif line.startswith(b"DONE ") and self.ready:
                 if self.pending is not None and line == f"DONE {self.pending}".encode():
                     self._finish_move()
             elif line != b"":
                 if self.ready:
-                    self._fail("The ESP32 returned an invalid motion response.")
+                    self._fail("The ESP32 rejected a control command.")
                 else:
                     self._fail("The ESP32 returned an unexpected firmware reply.")
                 return
@@ -134,7 +142,7 @@ class RobotLink(QObject):
         lift = pulse.direction in LIFT_DIRECTIONS
         if lift and not self.supports_lift:
             return None
-        limit = MAX_LIFT_MS if lift else MAX_MOVE_MS
+        limit = self.lift_limit_ms if lift else MAX_MOVE_MS
         if code is None or not 1 <= pulse.ms <= limit:
             raise ValueError("Invalid motor pulse.")
         move_id = self._next_id
@@ -149,6 +157,19 @@ class RobotLink(QObject):
         finished, self.pending = self.pending, None
         self._deadline = 0.0
         self.completed.emit(finished)
+
+    @property
+    def lift_limit_ms(self):
+        return MAX_LIFT_MS if self.supports_long_lift else LEGACY_MAX_LIFT_MS
+
+    def lock(self):
+        return self._servo_command(b"LOCK\n")
+
+    def open(self):
+        return self._servo_command(b"OPEN\n")
+
+    def _servo_command(self, command):
+        return self.ready and self.supports_servo and self.pending is None and self._write(command)
 
     def stop(self):
         self.pending = None
@@ -165,6 +186,8 @@ class RobotLink(QObject):
         was_ready = self.ready
         self.ready = False
         self.supports_lift = False
+        self.supports_servo = False
+        self.supports_long_lift = False
         self.pending = None
         self._deadline = 0.0
         self._input = b""

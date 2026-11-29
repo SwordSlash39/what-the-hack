@@ -5,7 +5,9 @@ from math import isfinite
 
 
 MAX_MOVE_MS = 2000  # Compatible with earlier timed firmware that capped drive pulses at 2000 ms.
-MAX_LIFT_MS = 160  # Also enforced by control.ino.
+MIN_LIFT_MS = 500
+MAX_LIFT_MS = 1000  # Also enforced by control.ino.
+LEGACY_MAX_LIFT_MS = 160
 LIFT_DIRECTIONS = ("up", "down")
 MIN_FORWARD_MS = 40
 MIN_TURN_MS = 15
@@ -34,7 +36,9 @@ class DriveSettings:
     speed: float
     turn_rate: float
     lift_enabled: bool = False
-    lift_extra_ms: int = 400
+    lift_extra_ms: int = 0
+    lift_min_ms: int = MIN_LIFT_MS
+    lift_max_ms: int = MAX_LIFT_MS
 
 
 @dataclass(frozen=True)
@@ -186,7 +190,7 @@ class Approach:
                 self.last_lift = None
                 if (self.settings.lift_extra_ms > 0 and observation.distance <= self.settings.standoff + 2
                         and abs(observation.bearing) <= ALIGNMENT_TOLERANCE):
-                    self.final_lift_remaining = self.settings.lift_extra_ms
+                    self.final_lift_remaining = max(self.settings.lift_extra_ms, self.settings.lift_min_ms)
                     return self._final_lift()
             return self._approach(observation)
 
@@ -212,8 +216,12 @@ class Approach:
         return Decision(f"Searching · turn {pulse.direction} for {pulse.ms} ms", pulse)
 
     def _final_lift(self):
-        ms = min(MAX_LIFT_MS, self.final_lift_remaining)
-        return Decision(f"Final lift offset: {ms} ms ({self.final_lift_remaining} ms remaining)", Pulse("up", ms))
+        remaining = self.final_lift_remaining
+        if remaining <= self.settings.lift_max_ms:
+            ms = remaining
+        else:
+            ms = min(self.settings.lift_max_ms, remaining - self.settings.lift_min_ms)
+        return Decision(f"Final lift offset: {ms} ms ({remaining} ms remaining)", Pulse("up", ms))
 
     def _align_lift(self, error):
         magnitude = abs(error)
@@ -224,7 +232,10 @@ class Approach:
             return Decision("Lift could not reach socket height. Approach stopped.", finished=True)
         direction = "up" if error > 0 else "down"
         reversing = self.last_lift is not None and self.last_lift != direction
-        ms = _duration(magnitude * (0.4 if reversing else 0.7), self.lift_rates[direction], 30, MAX_LIFT_MS)
+        ms = _duration(
+            magnitude * (0.4 if reversing else 0.7), self.lift_rates[direction],
+            self.settings.lift_min_ms, self.settings.lift_max_ms,
+        )
         return Decision(f"Lift {direction} {ms} ms · {magnitude:.1f} cm to align", Pulse(direction, ms))
 
     def _align(self, bearing, *, tracked=False):

@@ -23,6 +23,8 @@ CONTROLS
 →  Right
 W  Lift up
 S  Lift down
+K  Lock servo
+O  Unlock servo
 SPACE  Stop
 ESC    Quit
 """)
@@ -34,6 +36,8 @@ keymap = {
     "right": "F",
     "w": "U",
     "s": "D",
+    "k": "LOCK",
+    "o": "OPEN",
     "space": "S",
 }
 
@@ -49,7 +53,7 @@ try:
             break
 
         if event.name in keymap:
-            if event.name in ("w", "s") and any(keyboard.is_pressed(key) for key in ("ctrl", "alt", "windows")):
+            if event.name in ("w", "s", "k", "o") and any(keyboard.is_pressed(key) for key in ("ctrl", "alt", "windows")):
                 continue
             command = keymap[event.name]
             conn.sendall((command + "\n").encode())

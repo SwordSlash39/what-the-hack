@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication, QAbstractSpinBox, QCheckBox, QFrame,
 
 from app import label, main
 from fisheye_app import FISHEYE_STYLE, FisheyeTracker
-from robot_drive import Approach, DriveSettings, LIFT_DIRECTIONS, LIFT_TOLERANCE_CM, MAX_MOVE_MS, Observation, Pulse
+from robot_drive import Approach, DriveSettings, LIFT_DIRECTIONS, LIFT_TOLERANCE_CM, MAX_MOVE_MS, MIN_LIFT_MS, Observation, Pulse
 from robot_link import RobotLink
 from socket_geometry import ground_position
 
@@ -27,7 +27,7 @@ AUTO_MAX_FORWARD_MS = 20000  # Maximum forward travel per activation; re-arm man
 AUTO_MAX_TURN_MS = 6000
 MIN_SAFE_CLEARANCE_CM = 10  # A zero requested standoff is not a collision sensor.
 DEFAULT_TOOL_OFFSET_CM = -10  # The payload is about 10 cm below the camera.
-MANUAL_LIFT_MS = {"up": 60, "down": 40}
+LEGACY_LIFT_JOG_MS = {"up": 60, "down": 40}
 MANUAL_KEYS = {
     Qt.Key.Key_Up: "forward", Qt.Key.Key_Down: "backward",
     Qt.Key.Key_Left: "left", Qt.Key.Key_Right: "right",
@@ -97,20 +97,33 @@ class RobotTracker(FisheyeTracker):
             -100, 100, DEFAULT_TOOL_OFFSET_CM, " cm",
             "Height of the payload center relative to the lens. Use −10 cm when the payload is 10 cm below the camera.",
         )
-        self.lift_up = QPushButton("Lift up")
-        self.lift_down = QPushButton("Lift down")
+        self.lift_up = QPushButton("Up (W)")
+        self.lift_down = QPushButton("Down (S)")
+        self.lift_up.setAccessibleName("Lift up (W)")
+        self.lift_down.setAccessibleName("Lift down (S)")
+        self.lift_up.setToolTip("Click for a lift pulse. Hold W for repeated pulses, and release to stop.")
+        self.lift_down.setToolTip("Click for a lift pulse. Hold S for repeated pulses, and release to stop.")
         self.lift_up.clicked.connect(lambda: self._jog_lift("up"))
         self.lift_down.clicked.connect(lambda: self._jog_lift("down"))
         lift.addWidget(self.align_lift, 1)
         lift.addLayout(self._input("Tool offset", self.lift_offset), 1)
-        lift.addWidget(self.lift_up)
-        lift.addWidget(self.lift_down)
+        self.extra_lift = self._drive_input(
+            0, 2000, 0, " ms", "Optional upward adjustment at the stop distance. The updated firmware uses pulses of at least 500 ms.",
+        )
+        self.extra_lift.setSingleStep(MIN_LIFT_MS)
+        lift.addLayout(self._input("Extra lift", self.extra_lift), 1)
         layout.addLayout(lift)
-        self.extra_lift = self._drive_input(0, 2000, 0, " ms", "Optional upward lift at the stop distance, after the payload is aligned.")
-        offset_row = QHBoxLayout()
-        offset_row.addLayout(self._input("Extra lift after alignment", self.extra_lift), 1)
-        offset_row.addWidget(label("Hold arrows to drive or W/S to lift. Release to stop.", "muted", wrap=True), 2)
-        layout.addLayout(offset_row)
+
+        self.servo_lock = QPushButton("Lock")
+        self.servo_open = QPushButton("Unlock")
+        self.servo_lock.setAccessibleName("Lock servo")
+        self.servo_open.setAccessibleName("Unlock servo")
+        self.servo_lock.clicked.connect(lambda: self._set_servo(locked=True))
+        self.servo_open.clicked.connect(lambda: self._set_servo(locked=False))
+        manual = QHBoxLayout()
+        for button in (self.lift_up, self.lift_down, self.servo_lock, self.servo_open):
+            manual.addWidget(button, 1)
+        layout.addLayout(manual)
         self.lift_detail = label("Height alignment requires a visible faceplate.", "muted", wrap=True)
         layout.addWidget(self.lift_detail)
 
@@ -155,14 +168,19 @@ class RobotTracker(FisheyeTracker):
         self.robot_status.setText(message)
         self._enable_start()
 
-    def _enable_start(self):
-        idle = (self.link.ready and self.approach is None and self.motion is None and self.link.pending is None
+    def _idle(self):
+        return (self.link.ready and self.approach is None and self.motion is None and self.link.pending is None
                 and self.held_direction is None and not self.keep_approaching.isChecked())
+
+    def _enable_start(self):
+        idle = self._idle()
         self.start_drive.setEnabled(idle and self.running)
         self.align_lift.setEnabled(self.link.supports_lift)
         self.lift_offset.setEnabled(self.link.supports_lift)
         self.lift_up.setEnabled(idle and self.link.supports_lift)
         self.lift_down.setEnabled(idle and self.link.supports_lift)
+        self.servo_lock.setEnabled(idle and self.link.supports_servo)
+        self.servo_open.setEnabled(idle and self.link.supports_servo)
 
     def _disarm(self, message, *, send_stop=True):
         signals_blocked = self.keep_approaching.blockSignals(True)
@@ -267,15 +285,26 @@ class RobotTracker(FisheyeTracker):
             self.drive_status.setText(f"Auto {direction}: {duration} ms (camera-guided)")
 
     def _jog_lift(self, direction):
-        if (not self.link.supports_lift or self.approach is not None or self.motion is not None
-                or self.held_direction is not None or self.keep_approaching.isChecked()):
+        if not self.link.supports_lift or not self._idle():
             return
-        pulse = Pulse(direction, MANUAL_LIFT_MS[direction])
+        pulse = Pulse(direction, self._manual_duration(direction))
         move_id = self.link.move(pulse)
         if move_id is not None:
             self.motion = (move_id, pulse)
             self.drive_status.setText(f"Jogging lift {direction}…")
             self._enable_start()
+
+    def _manual_duration(self, direction):
+        if direction in LIFT_DIRECTIONS:
+            return MIN_LIFT_MS if self.link.supports_long_lift else LEGACY_LIFT_JOG_MS[direction]
+        return 800
+
+    def _set_servo(self, *, locked):
+        if not self._idle():
+            return
+        command = self.link.lock if locked else self.link.open
+        if command():
+            self.drive_status.setText("Servo lock commanded (0°)." if locked else "Servo unlock commanded (180°).")
 
     def _settings_changed(self):
         if self.approach is not None or self.keep_approaching.isChecked():
@@ -378,6 +407,8 @@ class RobotTracker(FisheyeTracker):
             max(MIN_SAFE_CLEARANCE_CM, self.standoff.value()), self.speed.value(), self.turn_rate.value(),
             lift_enabled=self._lift_enabled(),
             lift_extra_ms=self.extra_lift.value(),
+            lift_min_ms=MIN_LIFT_MS if self.link.supports_long_lift else 30,
+            lift_max_ms=self.link.lift_limit_ms,
         )
         self.approach = Approach(observation, settings)
         self.last_sequence = 0
@@ -407,7 +438,7 @@ class RobotTracker(FisheyeTracker):
             if not self.link.ready:
                 self.held_direction = None
             elif self.motion is None and self.link.pending is None:
-                pulse = Pulse(self.held_direction, MANUAL_LIFT_MS.get(self.held_direction, 800))
+                pulse = Pulse(self.held_direction, self._manual_duration(self.held_direction))
                 move_id = self.link.move(pulse)
                 if move_id is not None:
                     self.motion = (move_id, pulse)
@@ -456,6 +487,11 @@ class RobotTracker(FisheyeTracker):
 
     def _check_lift(self, observation, now):
         if self.approach.matches_target(observation) and not observation.tracked:
+            if self.approach.final_lift_remaining is None and observation.height_error is not None:
+                error = observation.height_error
+                direction = self.motion[1].direction
+                if abs(error) <= LIFT_TOLERANCE_CM or (error < 0 if direction == "up" else error > 0):
+                    self._pause_motion("Lift reached target height. Rechecking.", now)
             return
         if self.approach.final_lift_remaining is not None:
             self._disarm("Final lift stopped when the socket left view.")
