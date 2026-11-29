@@ -19,7 +19,7 @@ const int liftPin1 = 48;
 const int liftPin2 = 47;
 
 const uint32_t NUDGE_MS = 200;
-const uint32_t MAX_MOVE_MS = 500;
+const uint32_t MAX_MOVE_MS = 2000;
 const uint32_t MAX_LIFT_MS = 160;
 const uint32_t LIFT_NUDGE_MS = 60;
 const uint32_t BRAKE_MS = 30;

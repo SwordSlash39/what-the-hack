@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from math import isfinite
 
 
-MAX_MOVE_MS = 500  # Also enforced by control.ino.
+MAX_MOVE_MS = 2000  # Also enforced by control.ino.
 MAX_LIFT_MS = 160  # Also enforced by control.ino.
 LIFT_DIRECTIONS = ("up", "down")
 MIN_FORWARD_MS = 40
@@ -35,6 +35,7 @@ class DriveSettings:
     speed: float
     turn_rate: float
     lift_enabled: bool = False
+    lift_extra_ms: int = 400
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,7 @@ class Approach:
         self.speed = settings.speed
         self.turn_rates = {"left": settings.turn_rate, "right": settings.turn_rate}
         self.lift_rates = {"up": 8.0, "down": 16.0}
+        self.final_lift_remaining = None
         self.lift_aligned = not settings.lift_enabled
         self.lift_attempts = 0
         self.best_lift_error = float("inf")
@@ -163,6 +165,12 @@ class Approach:
         if self.total_moves >= MAX_APPROACH_MOVES:
             return Decision("Approach move limit reached. Robot stopped.", finished=True)
         if matched and not observation.tracked:
+            if self.final_lift_remaining is not None:
+                if self.final_lift_remaining <= 0:
+                    return Decision("Final camera-to-plug lift completed.", finished=True)
+                ms = min(MAX_LIFT_MS, self.final_lift_remaining)
+                self.final_lift_remaining -= ms
+                return Decision(f"Final lift offset: {ms} ms ({self.final_lift_remaining} ms remaining)", Pulse("up", ms))
             self._learn(observation)
             self.expected_bearing, self.expected_distance = observation.bearing, observation.distance
             self.bearing_tolerance = 18.0
@@ -170,16 +178,14 @@ class Approach:
             self.search_side = 1 if observation.bearing >= 0 else -1
             self.search_step = 0
             self.lost_since = None
-            if self.settings.lift_enabled:
+            if self.settings.lift_enabled and observation.distance <= self.settings.standoff + 2 and abs(observation.bearing) <= ALIGNMENT_TOLERANCE:
                 error = observation.height_error
                 if error is None or not isfinite(error):
-                    return Decision("Socket height is unavailable. Approach stopped.", finished=True)
-                self.lift_aligned = abs(error) <= LIFT_TOLERANCE_CM
-                if not self.lift_aligned:
+                    return Decision("Socket height unavailable. Stopped.", finished=True)
+                if abs(error) > LIFT_TOLERANCE_CM:
                     return self._align_lift(error)
-                self.lift_attempts = 0
-                self.best_lift_error = float("inf")
-                self.last_lift = None
+                self.final_lift_remaining = self.settings.lift_extra_ms
+                return self.decide(observation, now)
             return self._approach(observation)
 
         if self.lost_since is None:
@@ -190,7 +196,7 @@ class Approach:
                 self.expected_bearing = observation.bearing
                 return self._align(observation.bearing, tracked=True)
             return Decision("Waiting for a fresh socket detection")
-        if not self.lift_aligned:
+        if self.final_lift_remaining is not None or not self.lift_aligned:
             return Decision("Socket lost during height alignment. Approach stopped.", finished=True)
         if now < self.look_until:
             return Decision("Checking the new view")
