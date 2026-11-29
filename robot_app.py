@@ -120,6 +120,11 @@ class RobotTracker(FisheyeTracker):
         self.servo_open.setAccessibleName("Unlock servo")
         self.servo_lock.clicked.connect(lambda: self._set_servo(locked=True))
         self.servo_open.clicked.connect(lambda: self._set_servo(locked=False))
+        for button, key in ((self.servo_lock, "K"), (self.servo_open, "O")):
+            button.setToolTip(f"Press {key} to {button.text().lower()} the servo.")
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setAutoRepeat(False)
+            shortcut.activated.connect(button.click)
         manual = QHBoxLayout()
         for button in (self.lift_up, self.lift_down, self.servo_lock, self.servo_open):
             manual.addWidget(button, 1)
