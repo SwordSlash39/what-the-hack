@@ -21,6 +21,8 @@ CONTROLS
 ↓  Backward
 ←  Left
 →  Right
+W  Lift up
+S  Lift down
 SPACE  Stop
 ESC    Quit
 """)
@@ -30,6 +32,8 @@ keymap = {
     "down": "R",
     "left": "B",
     "right": "F",
+    "w": "U",
+    "s": "D",
     "space": "S",
 }
 
@@ -45,6 +49,8 @@ try:
             break
 
         if event.name in keymap:
+            if event.name in ("w", "s") and any(keyboard.is_pressed(key) for key in ("ctrl", "alt", "windows")):
+                continue
             command = keymap[event.name]
             conn.sendall((command + "\n").encode())
             print(f"Sent: {command}")
