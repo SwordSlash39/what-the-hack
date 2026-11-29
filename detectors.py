@@ -53,16 +53,20 @@ class Detection:
 
 
 def cached_weights(spec):
+    return cached_model(spec.asset, spec.sha256, WEIGHTS_URL + spec.asset)
+
+
+def cached_model(asset, sha256, url):
     MODEL_DIR.mkdir(exist_ok=True)
-    path = MODEL_DIR / spec.asset
+    path = MODEL_DIR / asset
     if path.is_file():
         with path.open("rb") as current:
-            if hashlib.file_digest(current, "sha256").hexdigest() == spec.sha256:
+            if hashlib.file_digest(current, "sha256").hexdigest() == sha256:
                 return path
 
     temp = None
     try:
-        request = Request(WEIGHTS_URL + spec.asset, headers={"User-Agent": "Socket Tracker/1.0"})
+        request = Request(url, headers={"User-Agent": "Socket Tracker/1.0"})
         with urlopen(request, timeout=25) as response:
             with tempfile.NamedTemporaryFile(dir=MODEL_DIR, suffix=".part", delete=False) as target:
                 temp = Path(target.name)
@@ -70,7 +74,7 @@ def cached_weights(spec):
                 while chunk := response.read(1024 * 1024):
                     digest.update(chunk)
                     target.write(chunk)
-        if digest.hexdigest() != spec.sha256:
+        if digest.hexdigest() != sha256:
             raise RuntimeError("The downloaded checkpoint failed its checksum.")
         temp.replace(path)
         return path

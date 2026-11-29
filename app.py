@@ -4,16 +4,20 @@ import logging
 import sys
 from collections import Counter
 from math import hypot
+from pathlib import Path
+from shutil import copyfileobj
+from time import perf_counter
 
 import cv2
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QPushButton,
-    QSlider, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QMainWindow,
+    QMessageBox, QPushButton, QSlider, QVBoxLayout, QWidget,
 )
 
 from detectors import MODELS
+from faces import FACE_DIR, PHOTO_EXTENSIONS, FaceWorker, PreviewFrame
 from live import CameraStream, Inference, InferenceJob, find_cameras
 
 
@@ -54,6 +58,8 @@ QSlider::sub-page:horizontal { background: #64cba1; border-radius: 2px; }
 QSlider::handle:horizontal { background: #a5efcb; width: 14px; margin: -5px 0; border-radius: 7px; }
 """
 
+MAX_FACE_PREVIEW_HOLD = 0.2
+
 
 def label(text="", style="", *, wrap=False):
     widget = QLabel(text)
@@ -81,20 +87,68 @@ class Preview(QWidget):
         self.setAccessibleName("Live camera preview with socket prediction boxes")
         self.image = QImage()
         self.detections = ()
+        self.face_detections = ()
         self.show_confidence = True
         self.message = "Start the camera to begin"
         self.sharpen_edges = False
         self.show_aim_guide = False
         self.target_angle = None
+        self.face_worker = FaceWorker()
+        self.faces_enabled = False
+        self.latest = None
+        self._preview_order = 0
+        self._rendered_order = 0
+        self._face_rendered_order = 0
+        self._rendered_at = 0.0
 
     def show_waiting(self, message):
+        self.reset_faces()
         self.image = QImage()
         self.detections = ()
         self.message = message
         self.update()
 
     def show_frame(self, frame, detections=(), *, show_confidence=True, target_angle=None):
-        pixels = frame.image
+        self._preview_order += 1
+        preview = PreviewFrame(self._preview_order, frame, detections, show_confidence, target_angle)
+        self.latest = preview
+        if self.faces_enabled:
+            self.face_worker.submit(preview)
+            if self.face_worker.snapshot().ready and perf_counter() - self._rendered_at < MAX_FACE_PREVIEW_HOLD:
+                return
+        self._render(preview)
+
+    def set_faces_enabled(self, enabled):
+        self.faces_enabled = enabled
+        self.face_worker.clear(retry=enabled)
+        self._face_rendered_order = 0
+        if self.latest is not None:
+            self._render(self.latest)
+            if enabled:
+                self.face_worker.submit(self.latest)
+
+    def reset_faces(self):
+        self.face_worker.clear()
+        self.latest = None
+        self.face_detections = ()
+        self._face_rendered_order = 0
+        self._rendered_at = 0.0
+        self.update()
+
+    def poll_faces(self):
+        state = self.face_worker.snapshot()
+        result = state.result
+        if self.faces_enabled and self.latest is not None:
+            if (result is not None and result.preview.order >= self._rendered_order
+                    and result.preview.order > self._face_rendered_order):
+                self._render(result.preview, result.detections)
+                self._face_rendered_order = result.preview.order
+            elif self.latest.order > self._rendered_order and perf_counter() - self._rendered_at >= MAX_FACE_PREVIEW_HOLD:
+                self._render(self.latest)
+        return state
+
+    def _render(self, preview, faces=()):
+        pixels = preview.frame.image
         if self.sharpen_edges:
             softened = cv2.GaussianBlur(pixels, (3, 3), 0.8)
             pixels = cv2.addWeighted(pixels, 1.45, softened, -0.45, 0)
@@ -102,9 +156,12 @@ class Preview(QWidget):
         self.image = QImage(
             pixels.data, width, height, pixels.strides[0], QImage.Format.Format_BGR888,
         ).copy()
-        self.detections = detections
-        self.show_confidence = show_confidence
-        self.target_angle = target_angle
+        self.detections = preview.detections
+        self.face_detections = faces
+        self.show_confidence = preview.show_confidence
+        self.target_angle = preview.target_angle
+        self._rendered_order = preview.order
+        self._rendered_at = perf_counter()
         self.update()
 
     def paintEvent(self, event):
@@ -145,6 +202,9 @@ class Preview(QWidget):
         for detection in reversed(self.detections):
             box = self._display_box(frame_rect, scale, detection)
             self._draw_detection(painter, frame_rect, box, detection, self.show_confidence)
+        for detection in self.face_detections:
+            box = self._display_box(frame_rect, scale, detection)
+            self._draw_detection(painter, frame_rect, box, detection, False, accent="#84ccff", cross=False)
 
     @staticmethod
     def _display_box(frame, scale, detection):
@@ -191,20 +251,22 @@ class Preview(QWidget):
         painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, text)
 
     @staticmethod
-    def _draw_detection(painter, frame, box, detection, show_confidence):
-        mint = QColor("#9bffd0")
+    def _draw_detection(painter, frame, box, detection, show_confidence, *, accent="#9bffd0", cross=True):
+        color = QColor(accent)
         painter.setPen(QPen(QColor("#0c211a"), 5))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(box)
-        painter.setPen(QPen(mint, 2))
+        painter.setPen(QPen(color, 2))
         painter.drawRect(box)
-        Preview._draw_cross(painter, box.center(), 5)
+        if cross:
+            Preview._draw_cross(painter, box.center(), 5)
         text = f"{detection.caption} {detection.score:.0%}" if show_confidence else detection.caption
+        text = painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, max(0, int(frame.width()) - 14))
         width = painter.fontMetrics().horizontalAdvance(text) + 14
         left = max(frame.left(), min(box.left(), frame.right() - width))
         top = box.top() - 23 if box.top() >= frame.top() + 23 else box.top() + 2
         tag = QRectF(left, top, width, 22)
-        painter.fillRect(tag, mint)
+        painter.fillRect(tag, color)
         painter.setPen(QColor("#10251e"))
         painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, text)
 
@@ -307,6 +369,22 @@ class SocketTracker(QMainWindow):
         self.start.clicked.connect(self.toggle_camera)
         fields.addWidget(self.start)
 
+        self.face_toggle = QCheckBox("Recognize faces")
+        self.face_toggle.toggled.connect(self.preview.set_faces_enabled)
+        fields.addWidget(self.face_toggle)
+        add_photos = QPushButton("Add photos")
+        add_photos.setToolTip("Add one face per photo. Use a filename such as Alice.jpg.")
+        add_photos.clicked.connect(self._add_face_photos)
+        face_folder = QPushButton("Folder")
+        face_folder.setAccessibleName("Open face gallery folder")
+        face_folder.clicked.connect(self._open_face_folder)
+        gallery = QHBoxLayout()
+        gallery.addWidget(add_photos, 1)
+        gallery.addWidget(face_folder)
+        fields.addLayout(gallery)
+        self.face_status = label("Name each photo after the person.", "muted", wrap=True)
+        fields.addWidget(self.face_status)
+
         results, readings = self._card()
         self.results_card = results
         sidebar.addWidget(results)
@@ -383,6 +461,7 @@ class SocketTracker(QMainWindow):
         self.displayed = None
         self.failed = False
         self.inference.clear()
+        self.preview.reset_faces()
         self.position.setText("—")
         self.summary.setText("Waiting for a prediction." if self.running else "Waiting for the camera.")
         self.performance.clear()
@@ -423,7 +502,63 @@ class SocketTracker(QMainWindow):
         self._set_status("○  Camera off", "idle")
         self.detail.setText("Camera stopped.")
 
+    def _open_face_folder(self):
+        try:
+            FACE_DIR.mkdir(exist_ok=True)
+            if QDesktopServices.openUrl(QUrl.fromLocalFile(str(FACE_DIR))):
+                return
+        except OSError:
+            pass
+        QMessageBox.warning(self, "Face gallery", f"Could not open {FACE_DIR}.")
+
+    def _add_face_photos(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Add labeled face photos", str(FACE_DIR.parent), "Face photos (*.jpg *.jpeg *.png)",
+        )
+        if not paths:
+            return
+        try:
+            FACE_DIR.mkdir(exist_ok=True)
+        except OSError:
+            QMessageBox.warning(self, "Face gallery", f"Could not create {FACE_DIR}.")
+            return
+        copied = skipped = 0
+        for filename in paths:
+            source = Path(filename)
+            if source.suffix.lower() not in PHOTO_EXTENSIONS:
+                skipped += 1
+                continue
+            destination = FACE_DIR / source.name
+            created = False
+            try:
+                with source.open("rb") as original, destination.open("xb") as copy:
+                    created = True
+                    copyfileobj(original, copy)
+                copied += 1
+            except OSError:
+                if created:
+                    try:
+                        destination.unlink(missing_ok=True)
+                    except OSError:
+                        logging.warning("Could not remove an incomplete gallery photo")
+                skipped += 1
+        message = f"Added {copied} photo(s) to the faces folder."
+        if skipped:
+            message += f" Skipped {skipped} duplicate or unreadable file(s)."
+        QMessageBox.information(self, "Face gallery", message)
+
     def tick(self):
+        if self.face_toggle.isChecked():
+            face_state = self.preview.poll_faces()
+            message = face_state.message if self.running else "Start the camera to recognize faces."
+            tooltip = face_state.error
+        else:
+            message = "Name each photo after the person."
+            tooltip = ""
+        if self.face_status.text() != message:
+            self.face_status.setText(message)
+        if self.face_status.toolTip() != tooltip:
+            self.face_status.setToolTip(tooltip)
         if not self.running:
             return
         state = self.stream.snapshot()
@@ -485,6 +620,7 @@ class SocketTracker(QMainWindow):
 
     def closeEvent(self, event):
         self.timer.stop()
+        self.preview.face_worker.close()
         self.inference.close()
         self.stream.close()
         super().closeEvent(event)
@@ -492,6 +628,7 @@ class SocketTracker(QMainWindow):
 
 def main(window_type=SocketTracker, stylesheet=STYLE):
     logging.basicConfig(level=logging.INFO)
+    cv2.setNumThreads(2)
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(stylesheet)

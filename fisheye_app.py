@@ -270,6 +270,7 @@ class FisheyeTracker(SocketTracker):
 
     def redisplay(self):
         self.displayed = None
+        self.preview.reset_faces()
         prediction = self.inference.snapshot()
         if self.running and prediction and prediction.job.run == self.run and not prediction.error:
             self.show_prediction(prediction)
