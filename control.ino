@@ -110,8 +110,8 @@ void right(uint32_t durationMs) {
 }
 
 void moveLift(bool up, uint32_t durationMs) {
-  digitalWrite(liftPin1, up ? LOW : HIGH);
-  digitalWrite(liftPin2, up ? HIGH : LOW);
+  digitalWrite(liftPin1, up ? HIGH : LOW);
+  digitalWrite(liftPin2, up ? LOW : HIGH);
   timeMovement(durationMs);
 }
 
