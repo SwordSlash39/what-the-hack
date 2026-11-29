@@ -3,6 +3,7 @@
 import logging
 from dataclasses import dataclass, replace
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from threading import Condition, Thread
 from time import perf_counter
 
@@ -32,18 +33,46 @@ MATCH_THRESHOLD = 0.48
 MATCH_MARGIN = 0.05
 
 
+def _weights(model):
+    folder, asset, digest = model
+    return str(cached_model(asset, digest, f"{ZOO}{folder}/{asset}"))
+
+
 class FaceRecognizer:
     def __init__(self, directory=FACE_DIR):
         self.directory = directory
-        weights = [cached_model(asset, digest, f"{ZOO}{folder}/{asset}")
-                   for folder, asset, digest in (FACE_DETECTOR, FACE_RECOGNIZER)]
-        self.detector = cv2.FaceDetectorYN.create(str(weights[0]), "", (320, 320), 0.82, 0.3, 500)
-        self.recognizer = cv2.FaceRecognizerSF.create(str(weights[1]), "")
+        self.detector = cv2.FaceDetectorYN.create(_weights(FACE_DETECTOR), "", (320, 320), 0.75, 0.3, 500)
+        self.recognizer = None
+        self.model_load = None
+        self.warning = ""
         self.files = {}
         self.names = np.array([], dtype=str)
         self.embeddings = np.empty((0, 128), dtype=np.float32)
         self.next_scan = 0.0
         self.message = ""
+
+    @staticmethod
+    def _load_name_model(result):
+        try:
+            model = cv2.FaceRecognizerSF.create(_weights(FACE_RECOGNIZER), "")
+            result.put((model, ""))
+        except Exception as error:
+            logging.exception("Face name model failed to load")
+            result.put((None, str(error) or type(error).__name__))
+
+    def _name_model_ready(self):
+        if self.recognizer is not None:
+            return True
+        if self.warning:
+            return False
+        if self.model_load is None:
+            self.model_load = SimpleQueue()
+            Thread(target=self._load_name_model, args=(self.model_load,), name="face-name-model", daemon=True).start()
+        try:
+            self.recognizer, self.warning = self.model_load.get_nowait()
+        except Empty:
+            return False
+        return self.recognizer is not None
 
     def _detect(self, image):
         height, width = image.shape[:2]
@@ -89,10 +118,15 @@ class FaceRecognizer:
             return
         self.next_scan = now + GALLERY_REFRESH_SECONDS
         self.directory.mkdir(exist_ok=True)
+        photos = [path for path in sorted(self.directory.iterdir())
+                  if path.suffix.lower() in PHOTO_EXTENSIONS and path.is_file()]
+        if photos and not self._name_model_ready():
+            self.message = "Names unavailable. Toggle to retry." if self.warning else "Loading name-matching model…"
+            if not self.warning:
+                self.next_scan = now + 0.25
+            return
         files = {}
-        for path in sorted(self.directory.iterdir()):
-            if path.suffix.lower() not in PHOTO_EXTENSIONS or not path.is_file():
-                continue
+        for path in photos:
             try:
                 stat = path.stat()
             except OSError:
@@ -155,6 +189,7 @@ class FaceState:
     ready: bool = False
     message: str = "Preparing face models…"
     error: str = ""
+    warning: str = ""
 
 
 class FaceWorker:
@@ -166,6 +201,7 @@ class FaceWorker:
         self._job = None
         self._state = FaceState()
         self._closed = False
+        self._reload_models = False
         self._thread = Thread(target=self._run, name="face-recognition", daemon=True)
         self._thread.start()
 
@@ -183,7 +219,11 @@ class FaceWorker:
         with self._condition:
             self._generation += 1
             self._job = None
-            self._state = FaceState() if retry and self._state.error else replace(self._state, result=None)
+            if retry and (self._state.error or self._state.warning):
+                self._reload_models = True
+                self._state = FaceState()
+            else:
+                self._state = replace(self._state, result=None)
 
     def close(self):
         with self._condition:
@@ -201,11 +241,19 @@ class FaceWorker:
                     return
                 generation, preview = self._job
                 self._job = None
+                if self._reload_models:
+                    recognizer = None
+                    self._reload_models = False
             try:
                 if recognizer is None:
                     recognizer = FaceRecognizer()
                 detections = recognizer.recognize(preview.frame.image)
-                state = FaceState(FaceResult(preview, detections), True, recognizer.message)
+                count = len(detections)
+                face_message = f"{count} {'face' if count == 1 else 'faces'}" if count else "No face detected"
+                state = FaceState(
+                    FaceResult(preview, detections), True, f"{face_message} · {recognizer.message}",
+                    warning=recognizer.warning,
+                )
             except Exception as error:
                 logging.exception("Face preview failed")
                 recognizer = None

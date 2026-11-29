@@ -58,7 +58,7 @@ QSlider::sub-page:horizontal { background: #64cba1; border-radius: 2px; }
 QSlider::handle:horizontal { background: #a5efcb; width: 14px; margin: -5px 0; border-radius: 7px; }
 """
 
-MAX_FACE_PREVIEW_HOLD = 0.2
+MAX_FACE_PREVIEW_HOLD = 0.3
 
 
 def label(text="", style="", *, wrap=False):
@@ -371,6 +371,7 @@ class SocketTracker(QMainWindow):
 
         self.face_toggle = QCheckBox("Recognize faces")
         self.face_toggle.toggled.connect(self.preview.set_faces_enabled)
+        self.face_toggle.setChecked(True)
         fields.addWidget(self.face_toggle)
         add_photos = QPushButton("Add photos")
         add_photos.setToolTip("Add one face per photo. Use a filename such as Alice.jpg.")
@@ -382,7 +383,7 @@ class SocketTracker(QMainWindow):
         gallery.addWidget(add_photos, 1)
         gallery.addWidget(face_folder)
         fields.addLayout(gallery)
-        self.face_status = label("Name each photo after the person.", "muted", wrap=True)
+        self.face_status = label("Start the camera to recognize faces.", "muted", wrap=True)
         fields.addWidget(self.face_status)
 
         results, readings = self._card()
@@ -551,7 +552,7 @@ class SocketTracker(QMainWindow):
         if self.face_toggle.isChecked():
             face_state = self.preview.poll_faces()
             message = face_state.message if self.running else "Start the camera to recognize faces."
-            tooltip = face_state.error
+            tooltip = face_state.error or face_state.warning
         else:
             message = "Name each photo after the person."
             tooltip = ""
